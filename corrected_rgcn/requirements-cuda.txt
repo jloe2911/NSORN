@@ -1,0 +1,6 @@
+# Install the CUDA wheel separately as documented in README.md:
+# torch==2.8.0 from https://download.pytorch.org/whl/cu128
+numpy==1.26.4
+rdflib==7.2.1
+torch-geometric==2.6.1
+

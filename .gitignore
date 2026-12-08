@@ -178,3 +178,8 @@ pyrightconfig.json
 datasets
 models
 Pellet/temp
+
+# Corrected Chapter 3 experiments: retain locally/server-side, never version models.
+corrected_outputs/
+torch_geometric.nn.conv.rgcn_conv_*.py
+*.tar.gz
