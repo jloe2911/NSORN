@@ -68,3 +68,36 @@ Exact recovered projection+TransE counts are in
 target population because both consume the same OWL roles, but Box2EL did not
 retain per-query targets or ranks; exact Box2EL post-preprocessing coverage is
 therefore not independently recoverable from its result text.
+
+## Condition-specific alignment protocol
+
+The aligned protocol is intentionally separate from the fixed-checkpoint design.
+It creates 260 models and evaluations: one for each dataset, condition, and seed
+42--46. The clean train and validation files remain in their declared roles.
+Only the current test condition contributes vocabulary allocation and typed
+evaluation candidates; none of its assertions contributes message-passing
+edges, positives, negatives, validation loss, or checkpoint selection.
+
+This matches the historical comparators' condition-specific model and vocabulary
+scope without copying their leakage into optimization. Historical Box2EL builds
+an mOWL `Dataset(train, validation, current test)`. Its class/individual tables
+therefore include current-test signatures, and its GCI and object-property
+negative sampling draws from those full tables. It uses Adam without explicit
+weight decay; geometric module constraints provide model-specific inductive
+regularization.
+
+Historical OWL2Vec* + TransE likewise builds its node table from projected clean
+train, clean validation, current test, and ontology signatures. PyKEEN training
+uses the clean projected triples but its entity table contains test-signature
+nodes, so they may be selected as corruptions. The runner specifies one negative
+per positive and `weight_decay=0.0`; TransE's own representation constraints are
+model-specific. Its relation table comes from training projection and unseen
+test relations use `<UNK>`.
+
+The aligned R-GCN retains its historical corrected choices: relation-aware tail
+corruption restricted to clean vocabulary, one negative per positive, and L2
+coefficient 0.01 over clean-node encoded representations and clean relation
+embeddings. Thus training-unit and vocabulary scope are aligned, while negative
+candidate scope, objective, and regularization remain architecture-specific and
+explicitly documented rather than silently harmonized. Changing those choices
+would be a separate sensitivity experiment and is not part of this campaign.

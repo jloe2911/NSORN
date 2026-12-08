@@ -12,6 +12,7 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import platform
 import random
 import subprocess
@@ -289,7 +290,7 @@ def repo_commit(root: Path) -> str | None:
         return None
 
 
-def prepare_dataset(root: Path, dataset: str) -> tuple[
+def prepare_dataset(root: Path, dataset: str, vocabulary_condition: str | None = None) -> tuple[
     list[tuple[str, str, str]], list[tuple[str, str, str]],
     dict[str, list[tuple[str, str, str]]], MappingBundle, dict[str, str]
 ]:
@@ -297,14 +298,20 @@ def prepare_dataset(root: Path, dataset: str) -> tuple[
         "train": root / "datasets" / f"{dataset}_train.owl",
         "validation": root / "datasets" / f"{dataset}_val.owl",
     }
-    for condition in conditions(dataset):
+    selected_test_conditions = (
+        conditions(dataset) if vocabulary_condition is None else (vocabulary_condition,)
+    )
+    for condition in selected_test_conditions:
         paths[f"test:{condition}"] = root / "datasets" / f"{condition}_test.owl"
     loaded = {name: triples(load_graph(path)) for name, path in paths.items()}
     tests = {
         name.split(":", 1)[1]: value
         for name, value in loaded.items() if name.startswith("test:")
     }
-    mapping = make_mapping(loaded["train"], loaded["validation"], tests.values())
+    mapping_tests = (
+        [tests[vocabulary_condition]] if vocabulary_condition is not None else tests.values()
+    )
+    mapping = make_mapping(loaded["train"], loaded["validation"], mapping_tests)
     return (
         loaded["train"], loaded["validation"], tests, mapping,
         {name: sha256_file(path) for name, path in paths.items()},
@@ -317,8 +324,11 @@ def train_once(
     condition_label: str,
     output_dir: Path,
     device: torch.device,
+    vocabulary_condition: str | None = None,
 ) -> dict[str, object]:
-    train, validation, _, mapping, input_hashes = prepare_dataset(root, config.dataset)
+    train, validation, _, mapping, input_hashes = prepare_dataset(
+        root, config.dataset, vocabulary_condition
+    )
     train_edges, train_types = (x.to(device) for x in tensorize(train, mapping))
     val_edges, val_types = (x.to(device) for x in tensorize(validation, mapping))
     rdf_type_id = mapping.relation_to_id.get(str(RDF.type))
@@ -390,12 +400,21 @@ def train_once(
         "clean_node_count": mapping.clean_node_count,
         "clean_relation_count": mapping.clean_relation_count,
         "mapping_hash": mapping.mapping_hash,
-        "policy": "clean train+validation vocabulary first; dataset-wide union of all 13 test vocabularies appended; test edges excluded from message passing, optimization, negative sampling, validation, and checkpoint selection",
+        "policy": (
+            "clean train+validation vocabulary first; current-condition test vocabulary appended; "
+            "test edges excluded from message passing, optimization, negative sampling, "
+            "validation, and checkpoint selection"
+            if vocabulary_condition is not None else
+            "clean train+validation vocabulary first; dataset-wide union of all 13 test "
+            "vocabularies appended; test edges excluded from message passing, optimization, "
+            "negative sampling, validation, and checkpoint selection"
+        ),
     }
     (run_dir / "mapping.json").write_text(json.dumps(mapping_payload, indent=2, sort_keys=True), encoding="utf-8")
     manifest: dict[str, object] = {
         "schema_version": 1,
         "condition_label": condition_label,
+        "vocabulary_condition": vocabulary_condition,
         "config": asdict(config),
         "architecture": "two-layer RGCN(200, num_blocks=5) + DistMult",
         "training_input_hash": train_input_hash,
@@ -420,6 +439,7 @@ def train_once(
             "git_commit": repo_commit(root),
             "device": str(device),
             "cuda_device": torch.cuda.get_device_name(device) if device.type == "cuda" else None,
+            "cublas_workspace_config": os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
             "argv": sys.argv,
         },
     }
@@ -446,6 +466,7 @@ def evaluate_condition(
     mapping_path: Path,
     output_dir: Path,
     device: torch.device,
+    vocabulary_condition: str | None = None,
 ) -> dict[str, object]:
     """Evaluate all historical-style targets and persist one row per query.
 
@@ -454,7 +475,10 @@ def evaluate_condition(
     passing; ``clean_vocab_supported`` is the subset whose complete triple was
     present in the clean train/validation vocabulary.
     """
-    train, validation, tests, prepared_mapping, input_hashes = prepare_dataset(root, dataset)
+    evaluation_started = time.perf_counter()
+    train, validation, tests, prepared_mapping, input_hashes = prepare_dataset(
+        root, dataset, vocabulary_condition
+    )
     mapping_payload = json.loads(mapping_path.read_text(encoding="utf-8"))
     mapping = MappingBundle(
         mapping_payload["node_to_id"], mapping_payload["relation_to_id"],
@@ -473,7 +497,10 @@ def evaluate_condition(
     model.eval()
     z = model.encoder(train_edges, train_types)
 
-    all_triples = train + validation + [edge for values in tests.values() for edge in values]
+    vocabulary_tests = (
+        tests.values() if vocabulary_condition is None else [tests[vocabulary_condition]]
+    )
+    all_triples = train + validation + [edge for values in vocabulary_tests for edge in values]
     class_terms = {
         node for s, p, o in all_triples for node in (
             (s, o) if p == str(RDFS.subClassOf) else ((o,) if p == str(RDF.type) else ())
@@ -533,7 +560,16 @@ def evaluate_condition(
         "checkpoint_sha256": sha256_file(checkpoint_path),
         "mapping_hash": mapping.mapping_hash,
         "test_input_sha256": input_hashes[f"test:{condition}"],
-        "candidate_policy": "dataset-wide typed vocabulary from clean train, clean validation, and all 13 test ontologies; classes for subsumption/membership tails and individuals for link-prediction tails",
+        "vocabulary_condition": vocabulary_condition,
+        "candidate_policy": (
+            "condition-specific typed vocabulary from clean train, clean validation, and the "
+            "current test condition; classes for subsumption/membership tails and individuals "
+            "for link-prediction tails"
+            if vocabulary_condition is not None else
+            "dataset-wide typed vocabulary from clean train, clean validation, and all 13 test "
+            "ontologies; classes for subsumption/membership tails and individuals for "
+            "link-prediction tails"
+        ),
         "rank_policy": "one-based pessimistic rank; ties count ahead",
         "tasks": {},
     }
@@ -557,6 +593,7 @@ def evaluate_condition(
                     / len(population_rows)
                     if population_rows else None
                 )
+    summary["evaluation_elapsed_seconds"] = time.perf_counter() - evaluation_started
     (output_dir / f"{condition}_summary.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True), encoding="utf-8"
     )
@@ -568,6 +605,7 @@ def run_evaluation(args: argparse.Namespace) -> None:
         Path(args.root).resolve(), args.dataset, args.condition,
         Path(args.checkpoint).resolve(), Path(args.mapping).resolve(),
         Path(args.output).resolve(), resolve_device(args.device),
+        vocabulary_condition=args.vocabulary_condition,
     )
     print(json.dumps(summary, indent=2, sort_keys=True))
 
@@ -626,12 +664,64 @@ def run_campaign(args: argparse.Namespace) -> None:
     }, sort_keys=True))
 
 
+def run_condition_campaign(args: argparse.Namespace) -> None:
+    """Train and evaluate one independent model per dataset/condition/seed."""
+    root = Path(args.root).resolve()
+    output = Path(args.output).resolve()
+    device = resolve_device(args.device)
+    selected_datasets = DATASETS if args.dataset == "all" else (args.dataset,)
+    selected_seeds = range(42, 47) if args.seed is None else (args.seed,)
+    selected_conditions = {
+        dataset: conditions(dataset) if args.condition is None else (args.condition,)
+        for dataset in selected_datasets
+    }
+    planned = sum(len(selected_conditions[d]) * len(selected_seeds) for d in selected_datasets)
+    trained = skipped_training = evaluated = skipped_evaluation = 0
+    for dataset in selected_datasets:
+        for condition in selected_conditions[dataset]:
+            if condition not in conditions(dataset):
+                raise ValueError(f"Condition {condition!r} does not belong to {dataset!r}")
+            for seed in selected_seeds:
+                run_dir = output / dataset / condition / f"seed_{seed}"
+                model_dir = run_dir / "model"
+                checkpoint = model_dir / "best.pt"
+                mapping = model_dir / "mapping.json"
+                manifest = model_dir / "manifest.json"
+                if checkpoint.exists() and mapping.exists() and manifest.exists() and not args.force:
+                    skipped_training += 1
+                    print(f"SKIP TRAIN {dataset} {condition} seed={seed}", flush=True)
+                else:
+                    print(f"TRAIN {dataset} {condition} seed={seed}", flush=True)
+                    train_once(
+                        root, TrainingConfig(dataset, seed, args.epochs), "model",
+                        run_dir, device, vocabulary_condition=condition,
+                    )
+                    trained += 1
+                summary_path = run_dir / "evaluation" / f"{condition}_summary.json"
+                if summary_path.exists() and not args.force:
+                    skipped_evaluation += 1
+                    print(f"SKIP EVAL {dataset} {condition} seed={seed}", flush=True)
+                else:
+                    print(f"EVAL {dataset} {condition} seed={seed}", flush=True)
+                    evaluate_condition(
+                        root, dataset, condition, checkpoint, mapping,
+                        run_dir / "evaluation", device, vocabulary_condition=condition,
+                    )
+                    evaluated += 1
+    print(json.dumps({
+        "planned_training_runs": planned, "trained_now": trained,
+        "skipped_training_runs": skipped_training, "planned_evaluations": planned,
+        "evaluated_now": evaluated, "skipped_evaluations": skipped_evaluation,
+    }, sort_keys=True))
+
+
 def run_aggregate(args: argparse.Namespace) -> None:
     root = Path(args.output).resolve()
     summaries = []
-    for path in sorted(root.glob("*/seed_*/evaluation/*_summary.json")):
+    for path in sorted(root.rglob("evaluation/*_summary.json")):
         payload = json.loads(path.read_text(encoding="utf-8"))
-        payload["seed"] = int(path.parts[-3].split("_", 1)[1])
+        seed_part = next(part for part in reversed(path.parts) if part.startswith("seed_"))
+        payload["seed"] = int(seed_part.split("_", 1)[1])
         payload["summary_path"] = str(path)
         summaries.append(payload)
     aggregate = {
@@ -684,6 +774,7 @@ def main() -> None:
     evaluation.add_argument("--condition", required=True)
     evaluation.add_argument("--checkpoint", required=True)
     evaluation.add_argument("--mapping", required=True)
+    evaluation.add_argument("--vocabulary-condition")
     evaluation.add_argument("--output", default="corrected_outputs/rgcn_evaluation")
     evaluation.add_argument("--device", default="auto")
     evaluation.set_defaults(func=run_evaluation)
@@ -696,6 +787,18 @@ def main() -> None:
     campaign.add_argument("--device", default="auto")
     campaign.add_argument("--force", action="store_true")
     campaign.set_defaults(func=run_campaign)
+    condition_campaign = subparsers.add_parser("condition-campaign")
+    condition_campaign.add_argument("--root", default=".")
+    condition_campaign.add_argument(
+        "--output", default="corrected_outputs/rgcn_condition_specific"
+    )
+    condition_campaign.add_argument("--dataset", choices=("all",) + DATASETS, default="all")
+    condition_campaign.add_argument("--condition")
+    condition_campaign.add_argument("--seed", type=int, choices=range(42, 47))
+    condition_campaign.add_argument("--epochs", type=int, default=300)
+    condition_campaign.add_argument("--device", default="auto")
+    condition_campaign.add_argument("--force", action="store_true")
+    condition_campaign.set_defaults(func=run_condition_campaign)
     aggregate = subparsers.add_parser("aggregate")
     aggregate.add_argument("--output", default="corrected_outputs/rgcn_campaign")
     aggregate.set_defaults(func=run_aggregate)

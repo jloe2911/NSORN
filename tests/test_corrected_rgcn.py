@@ -42,3 +42,13 @@ def test_campaign_shape_is_twenty_models_and_260_evaluations():
     assert all(len(conditions(dataset)) == 13 for dataset in DATASETS)
     assert len(DATASETS) * 5 == 20
     assert sum(len(conditions(dataset)) * 5 for dataset in DATASETS) == 260
+
+
+def test_condition_specific_mapping_excludes_other_test_vocabularies():
+    train = [("a", "r", "b")]
+    validation = [("b", "r", "c")]
+    first = make_mapping(train, validation, [[("x", "q", "a")]])
+    second = make_mapping(train, validation, [[("y", "r", "b")]])
+    assert "x" in first.node_to_id and "y" not in first.node_to_id
+    assert "y" in second.node_to_id and "x" not in second.node_to_id
+    assert first.clean_node_count == second.clean_node_count == 3

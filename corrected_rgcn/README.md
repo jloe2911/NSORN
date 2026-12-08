@@ -16,6 +16,12 @@ evaluates each selected checkpoint on all 13 conditions (260 evaluations).
 It is resumable: an existing complete model is reused and an existing condition
 summary is skipped. Use `--force` only to deliberately replace corrected runs.
 
+A separate `condition-campaign` protocol aligns the training unit with the
+historical Box2EL and OWL2Vec* + TransE runners: four datasets x 13 conditions
+x five seeds are 260 independent training runs and 260 evaluations. Each run's
+vocabulary is built only from clean train, clean validation, and that run's test
+condition. The fixed-checkpoint protocol above remains available and unchanged.
+
 ## Environment
 
 Use Python 3.12 and install `requirements-cuda.txt`. On an A40 server, install
@@ -28,6 +34,12 @@ python -m pip install --upgrade pip
 python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu128
 python -m pip install -r corrected_rgcn/requirements-cuda.txt
 python -c "import torch; assert torch.cuda.is_available(); print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0))"
+```
+
+Deterministic CUDA execution requires this environment variable in every job:
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
 ```
 
 `requirements-cuda.txt` intentionally does not repeat `torch`, so the CUDA
@@ -63,6 +75,50 @@ python -m corrected_rgcn.experiment campaign \
   --root "$PWD" --output "$PWD/corrected_outputs/rgcn_fixed_checkpoint" \
   --dataset all --epochs 300 --device cuda
 ```
+
+## Condition-specific protocol
+
+The largest dataset is `family`: its clean training ontology is 13,250,134
+bytes (versus 3,026,443 bytes for the next-largest, `pizza_250`). Use a
+representative high-noise condition for the university GPU pilot:
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+/usr/bin/time -v python -u -m corrected_rgcn.experiment condition-campaign \
+  --root "$PWD" --output "$PWD/corrected_outputs/rgcn_condition_pilot" \
+  --dataset family --condition family_logical_1 --seed 42 \
+  --epochs 300 --device cuda \
+  2>&1 | tee "$PWD/corrected_outputs/rgcn_condition_pilot.log"
+```
+
+Do not extrapolate from the earlier OWL2DL-1 fixed-checkpoint pilot alone. The
+training manifest records `elapsed_seconds`; the evaluation summary separately
+records `evaluation_elapsed_seconds`. Use those two values from this largest-
+dataset pilot to estimate the full 260-run campaign.
+
+Report the two timings after the pilot (no retraining):
+
+```bash
+jq '{training_seconds: .elapsed_seconds}' \
+  corrected_outputs/rgcn_condition_pilot/family/family_logical_1/seed_42/model/manifest.json
+jq '{evaluation_seconds: .evaluation_elapsed_seconds}' \
+  corrected_outputs/rgcn_condition_pilot/family/family_logical_1/seed_42/evaluation/family_logical_1_summary.json
+```
+
+Complete resumable condition-specific campaign:
+
+```bash
+export CUBLAS_WORKSPACE_CONFIG=:4096:8
+mkdir -p "$PWD/corrected_outputs/rgcn_condition_specific"
+nohup python -u -m corrected_rgcn.experiment condition-campaign \
+  --root "$PWD" --output "$PWD/corrected_outputs/rgcn_condition_specific" \
+  --dataset all --epochs 300 --device cuda \
+  > "$PWD/corrected_outputs/rgcn_condition_specific/campaign.log" 2>&1 &
+echo $! > "$PWD/corrected_outputs/rgcn_condition_specific/campaign.pid"
+```
+
+Reissue the same command to resume. A run is skipped only when checkpoint,
+mapping, manifest, and evaluation summary exist; never add `--force` to resume.
 
 For an unattended server job, capture the process ID and log:
 

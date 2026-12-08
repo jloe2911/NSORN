@@ -41,10 +41,16 @@ R-GCN results are inserted into the thesis:
   calls the protocols directly comparable, ranks methods across those values,
   or attributes differences solely to architecture depends on the historical
   R-GCN results and must be updated after corrected aggregation.
-- Any claim that all NSORN-comparison methods were retrained per noise condition
-  must be split: historical Box2EL, OWL2Vec* projection + TransE, and the current
-  Enhanced-GAT NSORN protocol are condition-specific; corrected R-GCN uses 20
-  fixed checkpoints evaluated across 260 condition/seed pairs.
+- The revised primary corrected R-GCN protocol is condition-specific: historical
+  Box2EL, OWL2Vec* projection + TransE, Enhanced-GAT's NSORN protocol, and the
+  aligned R-GCN now all train one model per condition and seed. The R-GCN total
+  is 260 training runs and 260 evaluations. This improves training-unit and
+  vocabulary-scope comparability, but does not make objectives, negative
+  sampling pools, or regularization identical; claims of complete protocol
+  identity or architecture-only causation remain unsupported.
+- The earlier corrected R-GCN fixed-checkpoint outputs remain a separately
+  labelled sensitivity analysis (20 checkpoints and 260 evaluations) and must
+  not be mixed into tables described as the aligned primary comparison.
 
 ## Related but not numerically dependent
 
